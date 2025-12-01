@@ -102,78 +102,78 @@ class write_buffer:
         if elem == -1:
             return
 
-        if self.current_line.shape == (1,1):    # This line is empty
-            self.current_line = np.ones((1, self.req_gen_bandwidth)) * -1
+        # Initialize current_line if it's empty
+        if self.current_line.shape == (1,1):
+            self.current_line = np.full((1, self.req_gen_bandwidth), -1, dtype=int)
 
         self.current_line[0, self.line_idx] = elem
         self.line_idx += 1
         self.free_space -= 1
 
-        if not self.line_idx < self.req_gen_bandwidth:
+        # Check if line is full
+        if self.line_idx >= self.req_gen_bandwidth:
             # Store to the cache matrix
-            # Fixing ISSUE #10
-            # if self.trace_matrix_cache.shape == (1,1):
             if self.trace_matrix_cache_empty:
-                self.trace_matrix_cache = self.current_line
+                self.trace_matrix_cache = self.current_line.copy()
                 self.trace_matrix_cache_empty = False
             else:
                 self.trace_matrix_cache = np.concatenate((self.trace_matrix_cache, self.current_line), axis=0)
 
-            self.current_line = np.ones((1,1)) * -1
+            # Reset current line
+            self.current_line = np.full((1, 1), -1, dtype=int)
             self.line_idx = 0
 
-            if not self.trace_matrix_cache.shape[0] < self.max_cache_lines:
+            # Check if cache is full and needs to be flushed
+            if self.trace_matrix_cache.shape[0] >= self.max_cache_lines:
                 self.append_to_trace_mat()
 
     #
     def append_to_trace_mat(self, force=False):
         if force:   # This forces the contents for self.current_line and self.trace_matrix cache to be dumped
-            if not self.line_idx == 0:
-                #if self.trace_matrix_cache.shape == (1,1):
+            if self.line_idx != 0:
                 if self.trace_matrix_cache_empty:
-                    self.trace_matrix_cache = self.current_line
+                    self.trace_matrix_cache = self.current_line.copy()
                     self.trace_matrix_cache_empty = False
                 else:
                     self.trace_matrix_cache = np.concatenate((self.trace_matrix_cache, self.current_line), axis=0)
 
-                self.current_line = np.ones((1,1)) * -1
+                self.current_line = np.full((1, 1), -1, dtype=int)
                 self.line_idx = 0
-        # Fixing ISSUE #10
-        # if self.trace_matrix_cache.shape == (1,1):
+                
         if self.trace_matrix_cache_empty:
             return
 
-        #if self.trace_matrix.shape == (1,1):
         if self.trace_matrix_empty:
-            self.trace_matrix = self.trace_matrix_cache
+            self.trace_matrix = self.trace_matrix_cache.copy()
             self.drain_buf_start_line_id = 0
             self.trace_matrix_empty = False
         else:
             self.trace_matrix = np.concatenate((self.trace_matrix, self.trace_matrix_cache), axis=0)
 
         self.trace_matrix_cache = np.zeros((1,1))
-        # Fixing ISSUE #10
         self.trace_matrix_cache_empty = True
 
     #
     def service_writes(self, incoming_requests_arr_np, incoming_cycles_arr_np):
         assert incoming_cycles_arr_np.shape[0] == incoming_requests_arr_np.shape[0], 'Cycles and requests do not match'
-        out_cycles_arr = []
+        
+        # Pre-allocate output array for better performance
+        num_requests = incoming_requests_arr_np.shape[0]
+        out_cycles_arr = np.zeros((num_requests, 1), dtype=int)
         offset = 0
 
-        DEBUG_num_drains = 0
-        DEBUG_append_to_trace_times = []
+        # Add progress bar for long operations
+        pbar = tqdm(range(num_requests), desc="Processing write requests", disable=True)
 
-        for i in tqdm(range(incoming_requests_arr_np.shape[0]), disable=True):
+        for i in pbar:
             row = incoming_requests_arr_np[i]
             cycle = incoming_cycles_arr_np[i]
             current_cycle = cycle[0] + offset
 
-            for elem in row:
-                # Pay no attention to empty requests
-                if elem == -1:
-                    continue
-
+            # Filter out invalid addresses (-1) to reduce iterations
+            valid_elems = row[row != -1]
+            
+            for elem in valid_elems:
                 self.store_to_trace_mat_cache(elem)
 
                 if current_cycle < self.drain_end_cycle:
@@ -185,17 +185,9 @@ class write_buffer:
                     self.append_to_trace_mat(force=True)
                     self.drain_end_cycle = self.empty_drain_buf(empty_start_cycle=current_cycle)
 
-            out_cycles_arr.append(current_cycle)
+            out_cycles_arr[i] = current_cycle
 
-        num_lines = incoming_requests_arr_np.shape[0]
-        out_cycles_arr_np = np.asarray(out_cycles_arr).reshape((num_lines, 1))
-
-        #print('DEBUG: Num Drains = ' + str(DEBUG_num_drains))
-        #print('DEBUG: Num appeneds = ' + str(len(DEBUG_append_to_trace_times)))
-        #plt.plot(DEBUG_append_to_trace_times)
-        #plt.show()
-
-        return out_cycles_arr_np
+        return out_cycles_arr
 
     #
     def empty_drain_buf(self, empty_start_cycle=0):
@@ -207,16 +199,16 @@ class write_buffer:
         requests_arr_np = self.trace_matrix[self.drain_buf_start_line_id: self.drain_buf_end_line_id, :]
         num_lines = requests_arr_np.shape[0]
 
+        # Calculate data size more efficiently
         data_sz_to_drain = num_lines * requests_arr_np.shape[1]
-        # Adjust for -1
-        for elem in requests_arr_np[-1,:]:
-            if elem == -1:
-                data_sz_to_drain -= 1
+        # Adjust for -1 elements in the last row
+        last_row = requests_arr_np[-1, :]
+        data_sz_to_drain -= np.sum(last_row == -1)
         self.num_access += data_sz_to_drain
 
-        cycles_arr = [x+empty_start_cycle for x in range(num_lines)]
-        cycles_arr_np = np.asarray(cycles_arr).reshape((num_lines, 1))
-        serviced_cycles_arr = self.backing_buffer.service_writes(requests_arr_np, cycles_arr_np)
+        # Create cycles array more efficiently
+        cycles_arr = np.arange(empty_start_cycle, empty_start_cycle + num_lines).reshape(-1, 1)
+        serviced_cycles_arr = self.backing_buffer.service_writes(requests_arr_np, cycles_arr)
 
         # Assign the cycles vector which will be used to generate the complete trace
         if not self.trace_valid:
@@ -238,9 +230,20 @@ class write_buffer:
         if self.trace_matrix_empty:
            return
 
+        # Add progress bar for buffer draining
+        total_lines = self.trace_matrix.shape[0] - self.drain_buf_start_line_id
+        pbar = tqdm(total=total_lines, desc="Draining write buffers", disable=True)
+
         while self.drain_buf_start_line_id < self.trace_matrix.shape[0]:
+            lines_before = self.drain_buf_start_line_id
             self.drain_end_cycle = self.empty_drain_buf(empty_start_cycle=cycle)
             cycle = self.drain_end_cycle + 1
+            
+            # Update progress bar
+            lines_processed = self.drain_buf_start_line_id - lines_before
+            pbar.update(lines_processed)
+        
+        pbar.close()
 
     #
     def get_trace_matrix(self):

@@ -160,34 +160,47 @@ class double_buffered_scratchpad:
         ifmap_hit_latency = self.ifmap_buf.get_hit_latency()
         filter_hit_latency = self.filter_buf.get_hit_latency()
 
-        ifmap_serviced_cycles = []
-        filter_serviced_cycles = []
-        ofmap_serviced_cycles = []
+        # Pre-allocate arrays for better performance
+        ifmap_serviced_cycles = np.zeros((ofmap_lines, 1), dtype=int)
+        filter_serviced_cycles = np.zeros((ofmap_lines, 1), dtype=int)
+        ofmap_serviced_cycles = np.zeros((ofmap_lines, 1), dtype=int)
 
-        pbar_disable = not self.verbose
-        for i in tqdm(range(ofmap_lines), disable=pbar_disable):
+        # Create cycle array for all lines at once
+        cycle_arr = np.arange(ofmap_lines).reshape(-1, 1) + self.stall_cycles
 
-            cycle_arr = np.zeros((1,1)) + i + self.stall_cycles
+        # Add progress bar for overall memory simulation
+        pbar = tqdm(total=3, desc="Memory simulation", disable=not self.verbose)
 
-            ifmap_demand_line = ifmap_demand_mat[i, :].reshape((1,ifmap_demand_mat.shape[1]))
-            ifmap_cycle_out = self.ifmap_buf.service_reads(incoming_requests_arr_np=ifmap_demand_line,
-                                                            incoming_cycles_arr=cycle_arr)
-            ifmap_serviced_cycles += [ifmap_cycle_out[0]]
-            ifmap_stalls = ifmap_cycle_out[0] - cycle_arr[0] - ifmap_hit_latency
+        # Process all lines in batch for better performance
+        pbar.set_description("Processing IFMAP reads")
+        ifmap_cycle_out = self.ifmap_buf.service_reads(incoming_requests_arr_np=ifmap_demand_mat,
+                                                      incoming_cycles_arr=cycle_arr)
+        pbar.update(1)
+        
+        pbar.set_description("Processing Filter reads")
+        filter_cycle_out = self.filter_buf.service_reads(incoming_requests_arr_np=filter_demand_mat,
+                                                        incoming_cycles_arr=cycle_arr)
+        pbar.update(1)
+        
+        pbar.set_description("Processing OFMAP writes")
+        ofmap_cycle_out = self.ofmap_buf.service_writes(incoming_requests_arr_np=ofmap_demand_mat,
+                                                        incoming_cycles_arr_np=cycle_arr)
+        pbar.update(1)
+        pbar.close()
 
-            filter_demand_line = filter_demand_mat[i, :].reshape((1, filter_demand_mat.shape[1]))
-            filter_cycle_out = self.filter_buf.service_reads(incoming_requests_arr_np=filter_demand_line,
-                                                           incoming_cycles_arr=cycle_arr)
-            filter_serviced_cycles += [filter_cycle_out[0]]
-            filter_stalls = filter_cycle_out[0] - cycle_arr[0] - filter_hit_latency
+        # Copy results to pre-allocated arrays
+        ifmap_serviced_cycles[:] = ifmap_cycle_out
+        filter_serviced_cycles[:] = filter_cycle_out
+        ofmap_serviced_cycles[:] = ofmap_cycle_out
 
-            ofmap_demand_line = ofmap_demand_mat[i, :].reshape((1, ofmap_demand_mat.shape[1]))
-            ofmap_cycle_out = self.ofmap_buf.service_writes(incoming_requests_arr_np=ofmap_demand_line,
-                                                             incoming_cycles_arr_np=cycle_arr)
-            ofmap_serviced_cycles += [ofmap_cycle_out[0]]
-            ofmap_stalls = ofmap_cycle_out[0] - cycle_arr[0]
+        # Calculate stalls vectorized
+        ifmap_stalls = ifmap_cycle_out - cycle_arr - ifmap_hit_latency
+        filter_stalls = filter_cycle_out - cycle_arr - filter_hit_latency
+        ofmap_stalls = ofmap_cycle_out - cycle_arr
 
-            self.stall_cycles += int(max(ifmap_stalls[0], filter_stalls[0], ofmap_stalls[0]))
+        # Calculate total stall cycles using vectorized max operation
+        max_stalls = np.maximum.reduce([ifmap_stalls, filter_stalls, ofmap_stalls])
+        self.stall_cycles = int(np.sum(max_stalls))
 
         if self.estimate_bandwidth_mode:
             # IDE shows warning as complete_all_prefetches is not implemented in read_buffer class
@@ -197,15 +210,10 @@ class double_buffered_scratchpad:
 
         self.ofmap_buf.empty_all_buffers(ofmap_serviced_cycles[-1])
 
-        # Prepare the traces
-        ifmap_services_cycles_np = np.asarray(ifmap_serviced_cycles).reshape((len(ifmap_serviced_cycles), 1))
-        self.ifmap_trace_matrix = np.concatenate((ifmap_services_cycles_np, ifmap_demand_mat), axis=1)
-
-        filter_services_cycles_np = np.asarray(filter_serviced_cycles).reshape((len(filter_serviced_cycles), 1))
-        self.filter_trace_matrix = np.concatenate((filter_services_cycles_np, filter_demand_mat), axis=1)
-
-        ofmap_services_cycles_np = np.asarray(ofmap_serviced_cycles).reshape((len(ofmap_serviced_cycles), 1))
-        self.ofmap_trace_matrix = np.concatenate((ofmap_services_cycles_np, ofmap_demand_mat), axis=1)
+        # Prepare the traces using pre-allocated arrays
+        self.ifmap_trace_matrix = np.concatenate((ifmap_serviced_cycles, ifmap_demand_mat), axis=1)
+        self.filter_trace_matrix = np.concatenate((filter_serviced_cycles, filter_demand_mat), axis=1)
+        self.ofmap_trace_matrix = np.concatenate((ofmap_serviced_cycles, ofmap_demand_mat), axis=1)
         self.total_cycles = int(ofmap_serviced_cycles[-1][0])
 
         # END of serving demands from memory

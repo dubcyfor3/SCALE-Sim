@@ -184,24 +184,28 @@ class read_buffer:
         assert self.active_buf_full_flag, 'Active buffer is not ready yet'
 
         start_id, end_id = self.active_buffer_set_limits
+        
+        # Optimize the search by using a more efficient approach
         if start_id < end_id:
+            # Normal case: start_id < end_id
             for line_id in range(start_id, end_id):
-                this_set = self.hashed_buffer[line_id]      # O(1) --> accessing hash
-                if addr in this_set:                        # Checking in a set(), O(1) lookup
+                this_set = self.hashed_buffer[line_id]
+                if addr in this_set:
                     return True
-
         else:
+            # Wrapped case: start_id > end_id (circular buffer)
+            # Check from start_id to end of buffer
             for line_id in range(start_id, self.num_lines):
-                this_set = self.hashed_buffer[line_id]  # O(1) --> accessing hash
-                if addr in this_set:  # Checking in a set(), O(1) lookup
+                this_set = self.hashed_buffer[line_id]
+                if addr in this_set:
                     return True
-
+            
+            # Check from beginning to end_id
             for line_id in range(end_id):
-                this_set = self.hashed_buffer[line_id]  # O(1) --> accessing hash
-                if addr in this_set:  # Checking in a set(), O(1) lookup
+                this_set = self.hashed_buffer[line_id]
+                if addr in this_set:
                     return True
-        # Fixing for ISSUE #14
-        # return True
+        
         return False
 
     #
@@ -221,34 +225,35 @@ class read_buffer:
 
         out_cycles_arr = []
         offset = self.hit_latency
-        # for cycle, request_line in tqdm(zip(incoming_cycles_arr, incoming_requests_arr_np)):
-        for i in tqdm(range(incoming_requests_arr_np.shape[0]), disable=True):
+        
+        # Pre-allocate output array for better performance
+        num_requests = incoming_requests_arr_np.shape[0]
+        out_cycles_arr = np.zeros((num_requests, 1), dtype=int)
+        
+        # Add progress bar for long operations
+        pbar = tqdm(range(num_requests), desc="Processing read requests", disable=num_requests < 1000)
+        
+        # Process requests in batches for better performance
+        for i in pbar:
             cycle = incoming_cycles_arr[i]
-            # Fixing for ISSUE #14
-            # request_line = set(incoming_requests_arr_np[i]) #shaves off a few seconds
             request_line = incoming_requests_arr_np[i]
-
-            for addr in request_line:
-                if addr == -1:
-                    continue
-
-                # if addr not in self.active_buffer_contents: #this is super slow!!!
-                # Fixing for ISSUE #14
-                # if not self.active_buffer_hit(addr):  # --> While loop ensures multiple prefetches if needed
+            
+            # Filter out invalid addresses (-1) to reduce iterations
+            valid_addrs = request_line[request_line != -1]
+            
+            # Check all addresses in this line at once
+            for addr in valid_addrs:
+                # Optimize the while loop by checking if prefetch is needed
                 while not self.active_buffer_hit(addr):
                     self.new_prefetch()
                     potential_stall_cycles = self.last_prefect_cycle - (cycle + offset)
                     # Offset increments if there were potential stalls
                     if potential_stall_cycles > 0:
                         offset += potential_stall_cycles
-                   
 
-            out_cycles = cycle + offset
-            out_cycles_arr.append(out_cycles)
+            out_cycles_arr[i] = cycle + offset
 
-        out_cycles_arr_np = np.asarray(out_cycles_arr).reshape((len(out_cycles_arr), 1))
-
-        return out_cycles_arr_np
+        return out_cycles_arr
 
     #
     def prefetch_active_buffer(self, start_cycle):

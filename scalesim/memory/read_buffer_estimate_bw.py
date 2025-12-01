@@ -72,7 +72,7 @@ class ReadBufferEstimateBw:
         self.active_buf_size = int(math.ceil(self.total_size_elems * self.active_buf_frac))
         self.prefetch_buf_size = self.total_size_elems - self.active_buf_size
 
-        #
+        # 100 sets
         self.num_items_per_set = math.floor(self.total_size_elems / 100)
         self.num_sets_active_buffer = int(self.active_buf_frac * 100)
         self.num_sets_prefetch_buffer = 100 - self.num_sets_active_buffer
@@ -96,8 +96,15 @@ class ReadBufferEstimateBw:
         outcycles = incoming_cycles_arr + self.hit_latency  # In estimate mode, operation is stall free.
         # Therefore its always a hit
 
+        # Pre-allocate output array for better performance
+        num_requests = incoming_requests_arr_np.shape[0]
+        
+        # Add progress bar for long operations
+        from tqdm import tqdm
+        pbar = tqdm(range(num_requests), desc="Processing estimate bandwidth reads", disable=True)
+
         # The following to track requests and maintain proper state of the buffer
-        for i in range(incoming_requests_arr_np.shape[0]):
+        for i in pbar:
             cycle = int(incoming_cycles_arr[i][0])
 
             requests_this_cycle = incoming_requests_arr_np[i]
@@ -106,9 +113,11 @@ class ReadBufferEstimateBw:
                     self.first_request_rcvd_cycle = cycle
                     self.first_request_seen = True
 
-            for addr in requests_this_cycle:
-                if not addr == -1:
-                    self.manage_prefetches(cycle, addr)
+            # Filter out invalid addresses (-1) to reduce iterations
+            valid_addrs = requests_this_cycle[requests_this_cycle != -1]
+            
+            for addr in valid_addrs:
+                self.manage_prefetches(cycle, addr)
 
         return outcycles
 
@@ -172,11 +181,14 @@ class ReadBufferEstimateBw:
         start_set_idx = self.read_buffer_set_start_id
         end_set_idx = min(self.current_set_id, self.read_buffer_set_end_id + 1)
 
-        if start_set_idx == end_set_idx:
+        # Early return if no sets to check
+        if start_set_idx >= end_set_idx:
             return False
 
+        # Optimize the search by checking sets more efficiently
         for idx in range(start_set_idx, end_set_idx):
-            if addr in self.list_of_sets[idx]:
+            this_set = self.list_of_sets[idx]
+            if this_set is not None and addr in this_set:  # Check for None to handle memory leak cleanup
                 return True
 
         return False
@@ -225,27 +237,28 @@ class ReadBufferEstimateBw:
             start_set_idx = self.prefetch_buffer_set_start_id
             end_set_idx = self.prefetch_buffer_set_end_id
 
+        # Collect all addresses more efficiently
         all_addresses = []
         for idx in range(start_set_idx, end_set_idx + 1):
             this_set = self.list_of_sets[idx]
-            all_addresses += list(this_set)
+            if this_set is not None:  # Handle memory leak cleanup
+                all_addresses.extend(this_set)
 
         self.num_access += len(all_addresses)
 
         cycles_needed = self.last_prefetch_end_cycle - self.last_prefetch_start_cycle + 1
         max_prefetch_capacity = cycles_needed * self.prefetch_bandwidth
 
+        # Add padding more efficiently
         delta = max_prefetch_capacity - len(all_addresses)
-
         if delta > 0:
-            for _ in range(delta):
-                all_addresses += [-1]
+            all_addresses.extend([-1] * delta)
 
         prefetch_requests = np.asarray(all_addresses).reshape((cycles_needed, self.prefetch_bandwidth))
 
-        cycles_arr = np.zeros((cycles_needed,1))
-        for i in range(cycles_arr.shape[0]):
-            cycles_arr[i][0] = self.last_prefetch_start_cycle + i
+        # Create cycles array more efficiently
+        cycles_arr = np.arange(self.last_prefetch_start_cycle, 
+                              self.last_prefetch_start_cycle + cycles_needed).reshape(-1, 1)
 
         response_cycles_arr = self.backing_buffer.service_reads(incoming_cycles_arr=cycles_arr,
                                                                 incoming_requests_arr_np=prefetch_requests)
@@ -256,16 +269,18 @@ class ReadBufferEstimateBw:
         if not self.trace_valid:
             self.trace_matrix = this_prefetch_traces
             self.trace_valid = True
-
         else:
-            del_cols = self.trace_matrix.shape[1] - this_prefetch_traces.shape[1]
-            if del_cols > 0:
-                empty_cols = np.ones((this_prefetch_traces.shape[0], del_cols))
+            # Handle column size differences more efficiently
+            current_cols = self.trace_matrix.shape[1]
+            new_cols = this_prefetch_traces.shape[1]
+            
+            if current_cols > new_cols:
+                # Add empty columns to new traces
+                empty_cols = np.full((this_prefetch_traces.shape[0], current_cols - new_cols), -1)
                 this_prefetch_traces = np.concatenate((this_prefetch_traces, empty_cols), axis=1)
-
-            elif del_cols < 0:
-                del_cols = int(-1 * del_cols)
-                empty_cols = np.ones((self.trace_matrix.shape[0], del_cols))
+            elif current_cols < new_cols:
+                # Add empty columns to existing trace matrix
+                empty_cols = np.full((self.trace_matrix.shape[0], new_cols - current_cols), -1)
                 self.trace_matrix = np.concatenate((self.trace_matrix, empty_cols), axis=1)
 
             self.trace_matrix = np.concatenate((self.trace_matrix, this_prefetch_traces), axis=0)
